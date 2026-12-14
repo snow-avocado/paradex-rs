@@ -3,18 +3,121 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::structs::{ModifyOrderRequest, OrderRequest};
-use cached::SizedCache;
-use cached::proc_macro::cached;
 use reqwest::header::{HeaderMap, HeaderValue};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use starknet_core::crypto::compute_hash_on_elements;
-use starknet_core::types::Felt;
-use starknet_core::utils::{
-    cairo_short_string_to_felt, get_contract_address, get_selector_from_name, starknet_keccak,
+use sha3::{Digest, Keccak256};
+use starknet_crypto::{
+    Felt, PedersenHasher, SignError, Signature, pedersen_hash, rfc6979_generate_k,
+    sign as ecdsa_sign_with_k,
 };
-use starknet_crypto::{PedersenHasher, Signature};
-use starknet_signers::SigningKey;
+
+/// Cairo short-string encoding (ASCII, at most 31 bytes, big-endian).
+pub(crate) fn cairo_short_string_to_felt(s: &str) -> Result<Felt> {
+    if !s.is_ascii() {
+        return Err(Error::StarknetError(
+            "Cairo string can only contain ASCII characters".to_string(),
+        ));
+    }
+    if s.len() > 31 {
+        return Err(Error::StarknetError(
+            "short string exceeds maximum length of 31 characters".to_string(),
+        ));
+    }
+    let mut buffer = [0u8; 32];
+    buffer[(32 - s.len())..].copy_from_slice(s.as_bytes());
+    Ok(Felt::from_bytes_be(&buffer))
+}
+
+/// Keccak-256 with the 6 most significant bits removed, as used by Starknet.
+pub(crate) fn starknet_keccak(data: &[u8]) -> Felt {
+    let mut hasher = Keccak256::new();
+    hasher.update(data);
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&hasher.finalize());
+    hash[0] &= 0b0000_0011;
+    Felt::from_bytes_be(&hash)
+}
+
+pub(crate) fn get_selector_from_name(func_name: &str) -> Result<Felt> {
+    if func_name == "__default__" || func_name == "__l1_default__" {
+        return Ok(Felt::ZERO);
+    }
+    if !func_name.is_ascii() {
+        return Err(Error::StarknetError(
+            "the provided name contains non-ASCII characters".to_string(),
+        ));
+    }
+    Ok(starknet_keccak(func_name.as_bytes()))
+}
+
+/// Pedersen hash over a list of elements, starting from 0 and finally
+/// hashing against the length of the list.
+pub(crate) fn compute_hash_on_elements(data: &[Felt]) -> Felt {
+    let mut current_hash = Felt::ZERO;
+    for elem in data {
+        current_hash = pedersen_hash(&current_hash, elem);
+    }
+    pedersen_hash(&current_hash, &data.len().into())
+}
+
+// "STARKNET_CONTRACT_ADDRESS" as a felt.
+const CONTRACT_ADDRESS_PREFIX: Felt = Felt::from_raw([
+    533439743893157637,
+    8635008616843941496,
+    17289941567720117366,
+    3829237882463328880,
+]);
+// 2 ** 251 - 256; contract addresses are reduced modulo this bound.
+const ADDR_BOUND: Felt = Felt::from_raw([
+    576459263475590224,
+    18446744073709255680,
+    160989183,
+    18446743986131443745,
+]);
+
+pub(crate) fn get_contract_address(
+    salt: Felt,
+    class_hash: Felt,
+    constructor_calldata: &[Felt],
+    deployer_address: Felt,
+) -> Felt {
+    let hash = compute_hash_on_elements(&[
+        CONTRACT_ADDRESS_PREFIX,
+        deployer_address,
+        salt,
+        class_hash,
+        compute_hash_on_elements(constructor_calldata),
+    ]);
+    // Hashes are field elements (< the Starknet prime < 2 * ADDR_BOUND),
+    // so a single subtraction is the modulo reduction.
+    if hash >= ADDR_BOUND {
+        hash - ADDR_BOUND
+    } else {
+        hash
+    }
+}
+
+/// Deterministic ECDSA signing (RFC-6979), identical to the signing-key
+/// implementation previously provided by starknet-signers/starknet-core.
+/// `secret_key` is the raw secret scalar.
+pub(crate) fn sign_hash(secret_key: &Felt, hash: &Felt) -> Result<Signature> {
+    let mut seed = None;
+    loop {
+        let k = rfc6979_generate_k(hash, secret_key, seed.as_ref());
+        match ecdsa_sign_with_k(secret_key, hash, &k) {
+            Ok(sig) => return Ok(sig.into()),
+            Err(SignError::InvalidMessageHash) => {
+                return Err(Error::StarknetError(
+                    "message hash is not in the range of [0, 2^251)".to_string(),
+                ));
+            }
+            Err(SignError::InvalidK) => {
+                seed = Some(seed.map_or(Felt::ONE, |s| s + Felt::ONE));
+            }
+        }
+    }
+}
 
 /*
 Ideally we could just use logic similar to below for signing.
@@ -97,20 +200,29 @@ pub fn account_address(
     ))
 }
 
-#[cached(
-    ty = "SizedCache<Felt, Result<Felt>>",
-    create = "{ SizedCache::with_size(100) }"
-)]
 fn domain_hash(chain_id: Felt) -> Result<Felt> {
+    // In practice a process only ever talks to one chain, so a single-entry
+    // cache is enough and avoids pulling in a caching crate for one hash.
+    static CACHE: std::sync::Mutex<Option<(Felt, Felt)>> = std::sync::Mutex::new(None);
+    if let Ok(cache) = CACHE.lock()
+        && let Some((cached_chain_id, cached_hash)) = *cache
+        && cached_chain_id == chain_id
+    {
+        return Ok(cached_hash);
+    }
     //chainId should be after version according to SNIP-12. However paradex has the order swapped.
     let domain_name_hash =
         starknet_keccak("StarkNetDomain(name:felt,chainId:felt,version:felt)".as_bytes());
-    Ok(compute_hash_on_elements(&[
+    let hash = compute_hash_on_elements(&[
         domain_name_hash,
-        cairo_short_string_to_felt("Paradex").map_err(|e| Error::StarknetError(e.to_string()))?,
+        cairo_short_string_to_felt("Paradex")?,
         chain_id,
         Felt::ONE,
-    ]))
+    ]);
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((chain_id, hash));
+    }
+    Ok(hash)
 }
 
 static REQUEST_TYPE_HASH: LazyLock<Felt> = LazyLock::new(|| {
@@ -144,7 +256,7 @@ pub fn onboarding_message_hash(chain_id: Felt, address: Felt) -> Result<Felt> {
 pub fn onboarding_headers(
     ethereum_account: &str,
     l2_chain: &Felt,
-    signing_key: &SigningKey,
+    secret_key: &Felt,
     account: &Felt,
 ) -> Result<HeaderMap> {
     let system_timestamp = SystemTime::now();
@@ -155,9 +267,7 @@ pub fn onboarding_headers(
         .into();
 
     let message_hash = crate::message::onboarding_message_hash(*l2_chain, *account)?;
-    let signature = signing_key
-        .sign(&message_hash)
-        .map_err(|e| Error::StarknetError(e.to_string()))?;
+    let signature = sign_hash(secret_key, &message_hash)?;
 
     let account_str = account.to_hex_string();
     let signature_str = format!(r#"["{}","{}"]"#, signature.r, signature.s);
@@ -199,7 +309,7 @@ pub fn auth_message_hash(
 
 pub fn auth_headers(
     l2_chain: &Felt,
-    signing_key: &SigningKey,
+    secret_key: &Felt,
     account: &Felt,
 ) -> Result<(SystemTime, HeaderMap)> {
     let system_timestamp = SystemTime::now();
@@ -212,9 +322,7 @@ pub fn auth_headers(
     let expiration = timestamp + 60 * 60;
     let message_hash =
         crate::message::auth_message_hash(*l2_chain, timestamp, expiration, *account)?;
-    let signature = signing_key
-        .sign(&message_hash)
-        .map_err(|e| Error::StarknetError(e.to_string()))?;
+    let signature = sign_hash(secret_key, &message_hash)?;
 
     let account_str = account.to_hex_string();
     let signature_str = format!(r#"["{}","{}"]"#, signature.r, signature.s);
@@ -239,7 +347,7 @@ static ORDER_TYPE_HASH: LazyLock<Felt> = LazyLock::new(|| {
 
 pub fn sign_order(
     order_request: &OrderRequest,
-    signing_key: &SigningKey,
+    secret_key: &Felt,
     signature_timestamp_ms: u128,
     chain_id: Felt,
     address: Felt,
@@ -283,13 +391,11 @@ pub fn sign_order(
     hasher.update(order_hash);
 
     let hash = hasher.finalize();
-    signing_key
-        .sign(&hash)
-        .map_err(|e| Error::StarknetError(e.to_string()))
+    sign_hash(secret_key, &hash)
 }
 
 static MODIFY_ORDER_TYPE_HASH: std::sync::LazyLock<Felt> = std::sync::LazyLock::new(|| {
-    starknet_core::utils::starknet_keccak(
+    starknet_keccak(
         "ModifyOrder(timestamp:felt,market:felt,side:felt,orderType:felt,size:felt,price:felt,id:felt)"
             .as_bytes(),
     )
@@ -305,7 +411,7 @@ fn str_to_felt(s: &str) -> Result<Felt> {
 
 pub fn sign_modify_order(
     order_request: &ModifyOrderRequest,
-    signing_key: &SigningKey,
+    secret_key: &Felt,
     signature_timestamp_ms: u128,
     chain_id: Felt,
     address: Felt,
@@ -350,9 +456,7 @@ pub fn sign_modify_order(
     hasher.update(order_hash);
 
     let hash = hasher.finalize();
-    signing_key
-        .sign(&hash)
-        .map_err(|e| Error::StarknetError(e.to_string()))
+    sign_hash(secret_key, &hash)
 }
 
 #[cfg(test)]
@@ -362,8 +466,7 @@ mod tests {
     use crate::structs::{Order, OrderInstruction, OrderRequest, OrderType, Side};
     use rust_decimal::Decimal;
     use rust_decimal::prelude::FromPrimitive;
-    use starknet_core::types::Felt;
-    use starknet_signers::SigningKey;
+    use starknet_crypto::Felt;
 
     #[test]
     fn test_domain_hash() {
@@ -433,14 +536,14 @@ mod tests {
             stp: None,
             trigger_price: None,
         };
-        let signing_key = SigningKey::from_secret_scalar(Felt::from_raw([1, 2, 3, 4]));
+        let secret_key = Felt::from_raw([1, 2, 3, 4]);
         let signature_timestamp_ms = 123456789;
         let chain_id = Felt::from_raw([5, 6, 7, 8]);
         let address = Felt::from_raw([9, 10, 11, 12]);
 
         let result = sign_order(
             &order_request,
-            &signing_key,
+            &secret_key,
             signature_timestamp_ms,
             chain_id,
             address,

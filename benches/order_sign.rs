@@ -5,7 +5,6 @@ use paradex::{
 };
 use rust_decimal::{Decimal, prelude::FromPrimitive};
 use starknet_crypto::Felt;
-use starknet_signers::SigningKey;
 
 use mimalloc::MiMalloc;
 
@@ -28,7 +27,7 @@ pub fn order_benchmark(c: &mut Criterion) {
         trigger_price: None,
     };
 
-    let signing_key: SigningKey = SigningKey::from_random();
+    let signing_key = Felt::from_raw([1, 2, 3, 4]);
     let signature_timestamp_ms: u128 = 1737256670821;
     let chain_id = Felt::from_hex("0x505249564154455f534e5f504f54435f5345504f4c4941").unwrap();
     let address = Felt::THREE;

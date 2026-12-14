@@ -1,56 +1,84 @@
 [package]
 name = "paradex"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license = "MIT"
 description = "Paradex client library"
 repository  = "https://github.com/snow-avocado/paradex-rs"
 
+[package.metadata.docs.rs]
+features = ["signing", "onboarding"]
+
 [dependencies]
-cached = "0.58.0"
-chrono = "0.4.41"
-futures-util = "0.3.31"
-jsonrpsee-core = "0.24.9"
-jsonrpsee-types = "0.24.9"
-log = "0.4.27"
-reqwest = { version = "0.13", features = ["json", "query"] }
-rust_decimal = {version="1.39.0", features=["serde"]}
-serde = "1.0.228"
-serde_json = "1.0.149"
-starknet-core = "0.16.0"
-starknet-crypto = "0.8.1"
-starknet-signers = "0.14.0"
-thiserror = "2.0.18"
-tokio = { version = "1.49.0", features=["full"]}
-tokio-tungstenite = {version = "0.28.0", features=["rustls-tls-native-roots"]}
-rustls = { version = "0.23.36", features = ["aws-lc-rs"] }
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+jsonrpsee-core = { version = "0.26.2", default-features = false }
+jsonrpsee-types = "0.26.2"
+log = "0.4.35"
+# Only what the REST client uses: JSON bodies, query params, and rustls
+# (aws-lc-rs provider, OS root store). No native-tls/openssl, no http2,
+# no system-proxy detection and no charset tables (responses are UTF-8).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
+rust_decimal = { version = "1.43.0", default-features = false, features = ["serde", "std"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "alloc", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "std"] }
 serde_tuple = "1.1.3"
-alloy-signer = { version = "1", optional = true }
-alloy-signer-local = { version = "1", optional = true }
-alloy-primitives = { version = "1", optional = true }
-alloy-sol-types = { version = "1", optional = true }
-num-bigint = { version = "0.4.6", optional = true }
-num-traits = { version = "0.2.19", optional = true }
-sha2 = { version = "0.10", optional = true }
-serde_with = "3.16.1"
+thiserror = "2.0.21"
+# Only the pieces the library itself uses (TCP streams for the websocket,
+# spawned reader task, mpsc/RwLock, timers, select!). The runtime flavor
+# (`#[tokio::main]`) is the application's concern, not the library's.
+tokio = { version = "1.54.2", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+
+# Starknet signing is optional: market-data-only consumers (no L2 key)
+# should not download or link the Starknet curve/Pedersen stack at all.
+# Only starknet-crypto is needed -- signing, the public key and Pedersen
+# hashing all live there; starknet-core/starknet-signers are not required.
+starknet-crypto = { version = "0.8.1", optional = true, default-features = false, features = ["std"] }
+# Feature-only dependency: starknet-crypto does not expose the `serde`
+# feature of the underlying starknet-types-core, which provides Felt's
+# Serialize/Deserialize impls (previously enabled via starknet-core).
+starknet-types-core = { version = "0.2.4", optional = true, default-features = false, features = ["serde", "alloc", "std"] }
+sha3 = { version = "0.11", optional = true, default-features = false, features = ["alloc"] }
+
+# Ethereum onboarding (deriving the Paradex key from an L1 key) is a
+# separate opt-in on top of `signing`.
+alloy-signer = { version = "2.8.0", optional = true, default-features = false }
+alloy-signer-local = { version = "2.8.0", optional = true, default-features = false }
+alloy-primitives = { version = "1.7.3", optional = true, default-features = false, features = ["std"] }
+alloy-sol-types = { version = "1.7.3", optional = true, default-features = false, features = ["std"] }
+num-bigint = { version = "0.5.1", optional = true, default-features = false, features = ["std"] }
+num-traits = { version = "0.2.19", optional = true, default-features = false }
+sha2 = { version = "0.11.3", optional = true, default-features = false, features = ["alloc"] }
 
 [features]
+# No defaults: the default build is public market data only (REST public
+# endpoints + websocket). Enable `signing` for authenticated/trading calls
+# (requires an L2 private key), and `onboarding` to derive that key from
+# an Ethereum private key.
 default = []
+signing = ["dep:starknet-crypto", "dep:starknet-types-core", "dep:sha3"]
 onboarding = [
-	"alloy-signer",
-	"alloy-signer-local",
-	"alloy-primitives",
-	"alloy-sol-types",
-	"num-bigint",
-	"num-traits",
-	"sha2",
+	"signing",
+	"dep:alloy-signer",
+	"dep:alloy-signer-local",
+	"dep:alloy-primitives",
+	"dep:alloy-sol-types",
+	"dep:num-bigint",
+	"dep:num-traits",
+	"dep:sha2",
 ]
 
 [dev-dependencies]
-clap = {version="4.5.54", default-features=false, features=["std", "derive"]}
-simple_logger = "5.1.0"
-criterion = "0.8.1"
-mimalloc = "0.1.47"
+clap = {version="4.6.10", default-features=false, features=["std", "derive"]}
+simple_logger = "5.2.0"
+criterion = { version = "0.8.2", default-features = false }
+mimalloc = "0.1.52"
+# Examples use `#[tokio::main]` (multi-thread runtime) and `Utc::now()`;
+# keep those heavier features in dev builds only so downstream library
+# consumers do not inherit them through feature unification.
+tokio = { version = "1.54.2", default-features = false, features = ["rt-multi-thread"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 
 [profile.bench]
 debug = true
@@ -58,3 +86,12 @@ debug = true
 [[bench]]
 name = "order_sign"
 harness = false
+required-features = ["signing"]
+
+[[example]]
+name = "order"
+required-features = ["signing"]
+
+[[example]]
+name = "rest"
+required-features = ["signing"]

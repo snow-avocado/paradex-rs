@@ -6,6 +6,32 @@ Both websocket and rest connectivity are supported. Currently a sub-set of the m
 
 The benchmark uses mimalloc as I notice a 10-20% speedup using a mimalloc vs default allocator. Suggest benchmarking on your system / environment.
 
+## Features
+
+By default (`default-features = false` behavior — there are no default features) the crate is a
+public market-data client only: public REST endpoints and the websocket. It does not pull in any
+Starknet signing code.
+
+- `signing` — Starknet order/auth signing, needed whenever an L2 private key is supplied to
+  `rest::Client::new`/`with_client`. Adds `starknet-crypto` (and `sha3` for Starknet keccak).
+- `onboarding` — additionally derive the Paradex (L2) key from an Ethereum private key.
+  Implies `signing`.
+
+```toml
+# Trading / authenticated client
+paradex = { version = "0.9", features = ["signing"] }
+# or, to onboard from an Ethereum key:
+paradex = { version = "0.9", features = ["onboarding"] }
+```
+
+Passing an L2 key (or calling the authenticated endpoints) in a build without `signing` fails
+with an error telling you to rebuild with the feature enabled.
+
+Other lean defaults: `tokio` enables only the features the library itself uses (`net`, `rt`,
+`sync`, `time`, `macros`) — your binary provides the runtime flavor via its own `tokio`
+dependency; `reqwest` is built with rustls (aws-lc-rs, OS root store) only, without http2,
+system-proxy detection, or charset tables.
+
 ## Support Me
 
 If you appreciate this crate, donate to 0x4a0b9C3781d78BDE1Ca29B216e78f192c636De0f on ethereum or base. Or use my paradex referral link for a 5% fee discount. [Click Here](https://app.paradex.trade/r/wisesplicerfc)

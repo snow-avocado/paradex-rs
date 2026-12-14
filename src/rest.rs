@@ -1,12 +1,13 @@
+#[cfg(feature = "signing")]
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "signing")]
 use log::trace;
 use reqwest::header::{HeaderMap, HeaderValue};
-use starknet_core::types::Felt;
-use starknet_core::utils::cairo_short_string_to_felt;
-use starknet_signers::SigningKey;
+#[cfg(feature = "signing")]
+use starknet_crypto::{Felt, get_public_key};
 use tokio::sync::RwLock;
 
 #[cfg(feature = "onboarding")]
@@ -17,15 +18,20 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 #[cfg(feature = "onboarding")]
 use crate::message::onboarding_headers;
-use crate::message::{account_address, auth_headers, sign_modify_order, sign_order};
+#[cfg(feature = "signing")]
+use crate::message::{
+    account_address, auth_headers, cairo_short_string_to_felt, sign_modify_order, sign_order,
+};
 #[cfg(feature = "onboarding")]
 use crate::onboarding::get_paradex_private_key;
+#[cfg(feature = "signing")]
+use crate::structs::JWTToken;
 #[cfg(feature = "onboarding")]
 use crate::structs::OnboardingRequest;
 use crate::structs::{
     AccountInformation, AccountMarginConfigurations, AccountMarginUpdate,
     AccountMarginUpdateResponse, BBO, Balances, CancelByMarketResponse, CursorResult, Fill,
-    FundingPayment, JWTToken, Kline, KlineParams, MarketStatic, MarketSummary, ModifyOrderRequest,
+    FundingPayment, Kline, KlineParams, MarketStatic, MarketSummary, ModifyOrderRequest,
     OrderBookInteractiveResponse, OrderBookParams, OrderBookResponse, OrderRequest, OrderUpdate,
     OrderUpdates, Positions, RestError, ResultsContainer, SystemConfig, SystemState,
     SystemTimeResponse, Trade, Transfer, TransferStatus,
@@ -34,6 +40,11 @@ use crate::url::URL;
 
 const JWT_UPDATE_INTERVAL: u64 = 240;
 
+#[cfg(not(feature = "signing"))]
+const SIGNING_FEATURE_DISABLED: &str = "the `signing` feature is not enabled; \
+    rebuild with `--features signing` to use an L2 private key";
+
+#[cfg_attr(not(feature = "signing"), allow(dead_code))]
 enum Method<Body: serde::Serialize> {
     Get(Vec<(String, String)>),
     Post(Body),
@@ -47,7 +58,9 @@ enum Method<Body: serde::Serialize> {
 pub struct Client {
     url: URL,
     client: reqwest::Client,
-    l2_chain_private_key_account: Option<(Felt, SigningKey, Felt)>,
+    // (chain id, secret key, account address); only present with `signing`.
+    #[cfg(feature = "signing")]
+    l2_chain_private_key_account: Option<(Felt, Felt, Felt)>,
     jwt: Arc<RwLock<(SystemTime, String)>>, // the current valid JWT and timestamp created
 }
 
@@ -104,6 +117,7 @@ impl Client {
     ///
     /// If the client cannot be created
     ///
+    #[allow(unused_mut)]
     pub async fn with_client(
         client: reqwest::Client,
         url: URL,
@@ -112,30 +126,32 @@ impl Client {
         let mut new_client = Self {
             url,
             client,
+            #[cfg(feature = "signing")]
             l2_chain_private_key_account: None,
             jwt: Arc::new(RwLock::new((UNIX_EPOCH, "".to_string()))),
         };
+        #[cfg(feature = "signing")]
         if let Some(hex_str) = l2_private_key_hex_str {
-            let signing_key = SigningKey::from_secret_scalar(
-                Felt::from_hex(hex_str.as_str())
-                    .map_err(|e| Error::StarknetError(e.to_string()))?,
-            );
-            let public_key = signing_key.verifying_key();
+            let secret_key = Felt::from_hex(hex_str.as_str())
+                .map_err(|e| Error::StarknetError(e.to_string()))?;
+            let public_key = get_public_key(&secret_key);
             let system_config = new_client.system_config().await?;
 
             let account = account_address(
-                public_key.scalar(),
+                public_key,
                 Felt::from_str(system_config.paraclear_account_proxy_hash.as_str())
                     .map_err(|e| Error::StarknetError(e.to_string()))?,
                 Felt::from_str(system_config.paraclear_account_hash.as_str())
                     .map_err(|e| Error::StarknetError(e.to_string()))?,
-            )
-            .map_err(|e| Error::StarknetError(e.to_string()))?;
+            )?;
 
-            let chain_id = cairo_short_string_to_felt(system_config.starknet_chain_id.as_str())
-                .map_err(|e| Error::StarknetError(e.to_string()))?;
+            let chain_id = cairo_short_string_to_felt(system_config.starknet_chain_id.as_str())?;
 
-            new_client.l2_chain_private_key_account = Some((chain_id, signing_key, account));
+            new_client.l2_chain_private_key_account = Some((chain_id, secret_key, account));
+        }
+        #[cfg(not(feature = "signing"))]
+        if l2_private_key_hex_str.is_some() {
+            return Err(Error::StarknetError(SIGNING_FEATURE_DISABLED.to_string()));
         }
         Ok(new_client)
     }
@@ -153,8 +169,7 @@ impl Client {
             .map_err(|e| Error::TypeConversionError(e.to_string()))?;
 
         let paradex_private_key = get_paradex_private_key(&eth_signer);
-        let paradex_signing_key = SigningKey::from_secret_scalar(paradex_private_key);
-        let paradex_public_key_hex = paradex_signing_key.verifying_key().scalar().to_hex_string();
+        let paradex_public_key_hex = get_public_key(&paradex_private_key).to_hex_string();
         let paradex_private_key_hex = paradex_private_key.to_hex_string();
 
         let client = Self::with_client(client, url, Some(paradex_private_key_hex.clone())).await?;
@@ -313,7 +328,14 @@ impl Client {
     ///
     /// A boolean indicating if the client has a private key set
     pub(crate) fn is_private(&self) -> bool {
-        self.l2_chain_private_key_account.is_some()
+        #[cfg(feature = "signing")]
+        {
+            self.l2_chain_private_key_account.is_some()
+        }
+        #[cfg(not(feature = "signing"))]
+        {
+            false
+        }
     }
 
     /// Get the current JWT token
@@ -363,36 +385,44 @@ impl Client {
     ///
     /// If the token cannot be refreshed
     pub async fn refresh_jwt(&self, force_update: bool) -> Result<()> {
-        // Write Lock to update JWT
-        let mut lock = self.jwt.write().await;
-
-        // Recheck if JWT is expired after acquiring write lock to prevent multiple updates at once with async calls
-        let is_jwt_expired = {
-            let (ts, _jwt) = &*lock;
-            SystemTime::now()
-                .duration_since(*ts)
-                .map_or(true, |duration| duration.as_secs() > JWT_UPDATE_INTERVAL)
-        };
-
-        // Update JWT if expired or forced update is requested
-        if is_jwt_expired || force_update {
-            let (l2_chain, signing_key, account) = self
-                .l2_chain_private_key_account
-                .as_ref()
-                .ok_or(Error::MissingPrivateKey)?;
-            let (timestamp, headers) = auth_headers(l2_chain, signing_key, account)?;
-            trace!("Auth Headers {headers:?}");
-            let token = self
-                .request::<&'static str, JWTToken>(
-                    Method::Post(""),
-                    "/v1/auth".into(),
-                    Some(headers),
-                )
-                .await
-                .map(|s| s.jwt_token)?;
-            *lock = (timestamp, token);
+        #[cfg(not(feature = "signing"))]
+        {
+            let _ = force_update;
+            return Err(Error::StarknetError(SIGNING_FEATURE_DISABLED.to_string()));
         }
-        Ok(())
+        #[cfg(feature = "signing")]
+        {
+            // Write Lock to update JWT
+            let mut lock = self.jwt.write().await;
+
+            // Recheck if JWT is expired after acquiring write lock to prevent multiple updates at once with async calls
+            let is_jwt_expired = {
+                let (ts, _jwt) = &*lock;
+                SystemTime::now()
+                    .duration_since(*ts)
+                    .map_or(true, |duration| duration.as_secs() > JWT_UPDATE_INTERVAL)
+            };
+
+            // Update JWT if expired or forced update is requested
+            if is_jwt_expired || force_update {
+                let (l2_chain, secret_key, account) = self
+                    .l2_chain_private_key_account
+                    .as_ref()
+                    .ok_or(Error::MissingPrivateKey)?;
+                let (timestamp, headers) = auth_headers(l2_chain, secret_key, account)?;
+                trace!("Auth Headers {headers:?}");
+                let token = self
+                    .request::<&'static str, JWTToken>(
+                        Method::Post(""),
+                        "/v1/auth".into(),
+                        Some(headers),
+                    )
+                    .await
+                    .map(|s| s.jwt_token)?;
+                *lock = (timestamp, token);
+            }
+            Ok(())
+        }
     }
 
     /// Submit onboarding information for the current client
@@ -402,11 +432,11 @@ impl Client {
         ethereum_account: &str,
         request: OnboardingRequest,
     ) -> Result<()> {
-        let (l2_chain, signing_key, account) = self
+        let (l2_chain, secret_key, account) = self
             .l2_chain_private_key_account
             .as_ref()
             .ok_or(Error::MissingPrivateKey)?;
-        let headers = onboarding_headers(ethereum_account, l2_chain, signing_key, account)?;
+        let headers = onboarding_headers(ethereum_account, l2_chain, secret_key, account)?;
 
         match self
             .request::<_, Value>(
@@ -458,28 +488,37 @@ impl Client {
     ///
     /// If the order cannot be created
     pub async fn create_order(&self, order_request: OrderRequest) -> Result<OrderUpdate> {
-        let signature_timestamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| Error::TimeError(e.to_string()))?
-            .as_millis();
+        #[cfg(not(feature = "signing"))]
+        {
+            let _ = order_request;
+            return Err(Error::StarknetError(SIGNING_FEATURE_DISABLED.to_string()));
+        }
+        #[cfg(feature = "signing")]
+        {
+            let signature_timestamp_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| Error::TimeError(e.to_string()))?
+                .as_millis();
 
-        let (l2_chain, signing_key, account) = self
-            .l2_chain_private_key_account
-            .as_ref()
-            .ok_or(Error::MissingPrivateKey)?;
+            let (l2_chain, secret_key, account) = self
+                .l2_chain_private_key_account
+                .as_ref()
+                .ok_or(Error::MissingPrivateKey)?;
 
-        let signature = sign_order(
-            &order_request,
-            signing_key,
-            signature_timestamp_ms,
-            *l2_chain,
-            *account,
-        )?;
+            let signature = sign_order(
+                &order_request,
+                secret_key,
+                signature_timestamp_ms,
+                *l2_chain,
+                *account,
+            )?;
 
-        let order = order_request.into_order([signature.r, signature.s], signature_timestamp_ms);
+            let order =
+                order_request.into_order([signature.r, signature.s], signature_timestamp_ms);
 
-        self.request_auth(Method::Post(order), "/v1/orders".into())
-            .await
+            self.request_auth(Method::Post(order), "/v1/orders".into())
+                .await
+        }
     }
 
     /// Create an order on the exchange
@@ -511,29 +550,37 @@ impl Client {
         &self,
         modify_order_request: ModifyOrderRequest,
     ) -> Result<OrderUpdate> {
-        let signature_timestamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| Error::TimeError(e.to_string()))?
-            .as_millis();
+        #[cfg(not(feature = "signing"))]
+        {
+            let _ = modify_order_request;
+            return Err(Error::StarknetError(SIGNING_FEATURE_DISABLED.to_string()));
+        }
+        #[cfg(feature = "signing")]
+        {
+            let signature_timestamp_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| Error::TimeError(e.to_string()))?
+                .as_millis();
 
-        let (l2_chain, signing_key, account) = self
-            .l2_chain_private_key_account
-            .as_ref()
-            .ok_or(Error::MissingPrivateKey)?;
+            let (l2_chain, secret_key, account) = self
+                .l2_chain_private_key_account
+                .as_ref()
+                .ok_or(Error::MissingPrivateKey)?;
 
-        let signature = sign_modify_order(
-            &modify_order_request,
-            signing_key,
-            signature_timestamp_ms,
-            *l2_chain,
-            *account,
-        )?;
+            let signature = sign_modify_order(
+                &modify_order_request,
+                secret_key,
+                signature_timestamp_ms,
+                *l2_chain,
+                *account,
+            )?;
 
-        let modify_order = modify_order_request
-            .into_modify_order([signature.r, signature.s], signature_timestamp_ms);
+            let modify_order = modify_order_request
+                .into_modify_order([signature.r, signature.s], signature_timestamp_ms);
 
-        let path = format!("/v1/orders/{}", modify_order.id);
-        self.request_auth(Method::Put(modify_order), path).await
+            let path = format!("/v1/orders/{}", modify_order.id);
+            self.request_auth(Method::Put(modify_order), path).await
+        }
     }
 
     /// Cancel an order on the exchange by order ID

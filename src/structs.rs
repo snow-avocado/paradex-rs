@@ -1,11 +1,26 @@
-use crate::error::{Error, Result};
+#[cfg(feature = "signing")]
+use crate::error::Result;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
-use serde_with::{DisplayFromStr, serde_as};
-use starknet_core::utils::cairo_short_string_to_felt;
+#[cfg(feature = "signing")]
 use starknet_crypto::Felt;
 use std::str::FromStr;
+
+fn deserialize_string_to_u64<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let s: String = String::deserialize(deserializer)?;
+    u64::from_str(&s).map_err(serde::de::Error::custom)
+}
+
+fn serialize_u64_as_string<S>(value: &u64, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&value.to_string())
+}
 
 fn deserialize_string_to_f64<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
 where
@@ -121,10 +136,12 @@ pub struct SystemState {
     pub status: SystemStatus,
 }
 
-#[serde_as]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SystemTimeResponse {
-    #[serde_as(as = "DisplayFromStr")]
+    #[serde(
+        serialize_with = "serialize_u64_as_string",
+        deserialize_with = "deserialize_string_to_u64"
+    )]
     pub server_time: u64,
 }
 
@@ -701,6 +718,7 @@ pub enum Side {
 }
 
 impl Side {
+    #[cfg(feature = "signing")]
     pub fn felt(&self) -> Felt {
         match self {
             Side::BUY => Felt::ONE,
@@ -805,18 +823,26 @@ pub enum OrderType {
 }
 
 impl OrderType {
+    #[cfg(feature = "signing")]
     pub fn felt(&self) -> Result<Felt> {
         match self {
-            OrderType::MARKET => cairo_short_string_to_felt("MARKET"),
-            OrderType::LIMIT => cairo_short_string_to_felt("LIMIT"),
-            OrderType::STOP_MARKET => cairo_short_string_to_felt("STOP_MARKET"),
-            OrderType::STOP_LIMIT => cairo_short_string_to_felt("STOP_LIMIT"),
-            OrderType::TAKE_PROFIT_LIMIT => cairo_short_string_to_felt("TAKE_PROFIT_LIMIT"),
-            OrderType::TAKE_PROFIT_MARKET => cairo_short_string_to_felt("TAKE_PROFIT_MARKET"),
-            OrderType::STOP_LOSS_MARKET => cairo_short_string_to_felt("STOP_LOSS_MARKET"),
-            OrderType::STOP_LOSS_LIMIT => cairo_short_string_to_felt("STOP_LOSS_LIMIT"),
+            OrderType::MARKET => crate::message::cairo_short_string_to_felt("MARKET"),
+            OrderType::LIMIT => crate::message::cairo_short_string_to_felt("LIMIT"),
+            OrderType::STOP_MARKET => crate::message::cairo_short_string_to_felt("STOP_MARKET"),
+            OrderType::STOP_LIMIT => crate::message::cairo_short_string_to_felt("STOP_LIMIT"),
+            OrderType::TAKE_PROFIT_LIMIT => {
+                crate::message::cairo_short_string_to_felt("TAKE_PROFIT_LIMIT")
+            }
+            OrderType::TAKE_PROFIT_MARKET => {
+                crate::message::cairo_short_string_to_felt("TAKE_PROFIT_MARKET")
+            }
+            OrderType::STOP_LOSS_MARKET => {
+                crate::message::cairo_short_string_to_felt("STOP_LOSS_MARKET")
+            }
+            OrderType::STOP_LOSS_LIMIT => {
+                crate::message::cairo_short_string_to_felt("STOP_LOSS_LIMIT")
+            }
         }
-        .map_err(|e| Error::StarknetError(e.to_string()))
     }
 }
 
@@ -860,6 +886,7 @@ pub struct OrderRequest {
 }
 
 impl OrderRequest {
+    #[cfg(feature = "signing")]
     pub(crate) fn into_order(self, signature: [Felt; 2], signature_timestamp: u128) -> Order {
         Order {
             instruction: self.instruction,
@@ -879,6 +906,7 @@ impl OrderRequest {
     }
 }
 
+#[cfg(feature = "signing")]
 fn serialize_signature_as_string<S>(
     value: &[Felt; 2],
     serializer: S,
@@ -893,6 +921,7 @@ where
     ))
 }
 
+#[cfg(feature = "signing")]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Order {
     pub instruction: OrderInstruction,
@@ -930,6 +959,7 @@ pub struct ModifyOrderRequest {
 }
 
 impl ModifyOrderRequest {
+    #[cfg(feature = "signing")]
     pub(crate) fn into_modify_order(
         self,
         signature: [Felt; 2],
@@ -948,6 +978,7 @@ impl ModifyOrderRequest {
     }
 }
 
+#[cfg(feature = "signing")]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModifyOrder {
     pub id: String,
@@ -1414,5 +1445,14 @@ mod tests {
         let error = serde_json::from_str::<RestError>(text).unwrap();
         assert_eq!(error.message, "rate limit exceeded");
         assert!(error.error.is_none());
+    }
+
+    #[test]
+    fn system_time_response_string_roundtrip() {
+        // The API sends server_time as a string.
+        let text = r#"{"server_time":"1737473412000"}"#;
+        let parsed = serde_json::from_str::<SystemTimeResponse>(text).unwrap();
+        assert_eq!(parsed.server_time, 1737473412000);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), text);
     }
 }

@@ -1,4 +1,5 @@
 pub mod error;
+#[cfg(feature = "signing")]
 pub mod message;
 #[cfg(feature = "onboarding")]
 pub mod onboarding;
